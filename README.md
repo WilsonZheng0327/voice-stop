@@ -10,9 +10,22 @@ Runs as its own process, separate from the speech LLM. No internet.
 uv venv --python 3.12 .venv && uv pip install --python .venv vosk sounddevice numpy
 # model (~40 MB), unzip into models/
 curl -LO https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip && unzip vosk-model-small-en-us-0.15.zip -d models
-.venv/bin/python voice_stop.py -v          # talk to it; -v also prints what it ignored
+.venv/bin/python voice_stop.py -v          # talk to it; -v logs every decision (fired/ignored + why)
+.venv/bin/python voice_stop.py -t --log debug.log   # also log a full transcript, and save the log
 .venv/bin/python test_voice_stop.py        # self-check (rule layer + synthetic `say` clips on macOS)
 ```
+
+Debug log (stderr, `-v` / `-t`), one timestamped line per event:
+
+```
+01:21:38.922  speech start      rms 375, noise floor 0
+01:21:38.928  ignored           stop(1.00) + 1 other word(s)  [non-command words]
+01:21:39.290  transcript        "stop section"
+```
+
+The detector itself only knows the command words (everything else is `[unk]`), so `-t` runs a second,
+unrestricted recognizer in its own thread purely for the transcript. It never affects triggering or latency,
+and its lines arrive a few hundred ms after the decision.
 
 Output is one JSON line per command:
 

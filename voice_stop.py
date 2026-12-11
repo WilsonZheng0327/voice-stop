@@ -8,6 +8,7 @@ import argparse
 import json
 import queue
 import sys
+import threading
 import time
 import wave
 from pathlib import Path
@@ -19,6 +20,15 @@ HERE = Path(__file__).parent
 RATE = 16000
 BLOCK = 800  # 50 ms
 DEFAULT_MODEL = HERE / "models" / "vosk-model-small-en-us-0.15"
+LOG_FILE = None  # set by --log; debug lines go to stderr and here
+
+
+def log(msg):
+    line = time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}  {msg}"
+    print(line, file=sys.stderr, flush=True)
+    if LOG_FILE:
+        LOG_FILE.write(line + "\n")
+        LOG_FILE.flush()
 
 
 def load_config(path=HERE / "commands.json"):
@@ -81,6 +91,8 @@ def run(blocks, on_event, cfg, model_path=DEFAULT_MODEL, verbose=False):
         floor = rms if rms < floor else floor + 0.001 * (rms - floor)
         quiet = quiet + dur if rms < max(floor * cfg["silence_ratio"], 50) else 0.0
         if not quiet:
+            if verbose and pos - loud_pos > cfg["endpoint_silence_s"] + dur:
+                log(f"speech start      rms {rms:.0f}, noise floor {floor:.0f}")
             loud_pos = pos
         if rec.AcceptWaveform(data):  # Kaldi's own endpoint (slow on vosk 0.3.44, ~0.5-0.8 s)
             words = json.loads(rec.Result()).get("result", [])
@@ -92,20 +104,47 @@ def run(blocks, on_event, cfg, model_path=DEFAULT_MODEL, verbose=False):
         if intent:
             # latency = silence waited (stream time) + compute/queueing delay since this block arrived
             latency = (pos - loud_pos) + (time.monotonic() - wall)
-            on_event({"intent": intent, "text": " ".join(w["word"] for w in words),
-                      "conf": round(min(w["conf"] for w in words), 2),
-                      "latency_s": round(latency, 3),
-                      "t": time.time()})
-        elif verbose and words:
+            ev = {"intent": intent, "text": " ".join(w["word"] for w in words),
+                  "conf": round(min(w["conf"] for w in words), 2),
+                  "latency_s": round(latency, 3), "t": time.time()}
+            on_event(ev)
+        if verbose and words:
             heard = " ".join(f"{w['word']}({w['conf']:.2f})" for w in words if w["word"] != "[unk]")
             n = sum(w["word"] == "[unk]" for w in words)
-            print(f"  ignored: {heard or '-'}" + (f" + {n} other word(s)" if n else "") + f"  [{reason}]",
-                  file=sys.stderr, flush=True)
+            what = (heard or "-") + (f" + {n} other word(s)" if n else "")
+            how = "early, after short silence" if quiet >= cfg["endpoint_silence_s"] else "Kaldi endpoint"
+            log(f"FIRED {intent:7}   {what}  latency {latency:.2f}s ({how})" if intent
+                else f"ignored           {what}  [{reason}]")
 
 
 def _only_commands(rec, cfg):
     toks = json.loads(rec.PartialResult()).get("partial", "").split()
     return bool(toks) and "[unk]" not in toks
+
+
+def with_transcript(blocks, model_path=DEFAULT_MODEL):
+    """Pass blocks through unchanged while a second, unrestricted recognizer logs the full transcript.
+    Runs in its own thread so the trigger path never waits on it."""
+    q = queue.Queue()
+
+    def work():
+        rec = vosk.KaldiRecognizer(vosk.Model(str(model_path)), RATE)
+        while True:
+            data = q.get()
+            if data is None or rec.AcceptWaveform(data):
+                text = json.loads(rec.Result() if data else rec.FinalResult()).get("text", "")
+                if text:
+                    log(f'transcript        "{text}"')
+            if data is None:
+                return
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    for wall, data in blocks:
+        q.put(data)
+        yield wall, data
+    q.put(None)  # end of input (wav): let the transcript catch up
+    t.join()
 
 
 def mic_blocks(device=None):
@@ -154,10 +193,20 @@ def main():
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--sink", choices=["auto", "ros", "stdout"], default="auto")
     ap.add_argument("--topic", default="/voice_stop/command")
-    ap.add_argument("-v", "--verbose", action="store_true", help="print ignored utterances")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="log speech start, every fired/ignored decision with confidences and latency")
+    ap.add_argument("-t", "--transcript", action="store_true",
+                    help="also log a full transcript from a second recognizer (implies -v)")
+    ap.add_argument("--log", help="also append debug lines to this file")
     a = ap.parse_args()
+    global LOG_FILE
+    if a.log:
+        LOG_FILE = open(a.log, "a")
+    a.verbose = a.verbose or a.transcript or bool(a.log)
     device = int(a.device) if a.device and a.device.isdigit() else a.device
     blocks = wav_blocks(a.wav) if a.wav else mic_blocks(device)
+    if a.transcript:
+        blocks = with_transcript(blocks, a.model)
     try:
         run(blocks, make_sink(a.sink, a.topic), load_config(a.config), a.model, a.verbose)
     except KeyboardInterrupt:
