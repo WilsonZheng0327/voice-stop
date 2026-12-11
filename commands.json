@@ -5,7 +5,6 @@
     "EGRESS": ["clear", "get out", "back off"]
   },
   "min_conf": 0.6,
-  "max_utterance_s": 1.5,
   "endpoint_silence_s": 0.3,
   "silence_ratio": 3.0
 }

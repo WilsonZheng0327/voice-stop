@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Self-check. Rule-layer asserts always run; on macOS, also end-to-end on clips made with `say`
 (synthetic voice, so no human-subject data). Run: .venv/bin/python test_voice_stop.py"""
+import json
 import shutil
 import subprocess
 import sys
 import tempfile
+import types
+import wave
 from pathlib import Path
+
+import numpy as np
 
 import voice_stop as vs
 
@@ -20,10 +25,38 @@ assert vs.classify(W("stop", "[unk]"), cfg)[0] is None          # "stop suction"
 assert vs.classify(W("hold", "[unk]"), cfg)[0] is None          # "hold this"
 assert vs.classify(W("stop", "proceed"), cfg)[0] is None        # mixed
 assert vs.classify(W("get"), cfg)[0] is None                    # half a phrase
-assert vs.classify(W("stop", "stop", "stop", "stop", "stop", "stop"), cfg)[0] is None  # too long
+assert vs.classify(W(*["stop"] * 6), cfg)[0] == "STOP"  # panicked repetition must fire
 low = W("stop"); low[0]["conf"] = 0.3
 assert vs.classify(low, cfg)[0] is None
 print("rule layer: ok")
+
+# config: case is normalized, a phrase in two intents or a word the model lacks fails loudly at startup
+cfgfile = Path(tempfile.mkdtemp()) / "c.json"
+def cfg_with(intents):
+    cfgfile.write_text(json.dumps({**{k: v for k, v in cfg.items() if k not in ("phrases", "max_phrase_words")},
+                                   "intents": intents}))
+    return vs.load_config(cfgfile)
+assert "stop" in cfg_with({"STOP": ["STOP"]})["phrases"]
+for bad in ({"A": ["stop"], "B": ["stop"]}, {"A": ["zzqxv"]}):
+    try:
+        vs.make_recognizer(cfg_with(bad))
+        raise AssertionError(f"accepted bad config {bad}")
+    except ValueError:
+        pass
+
+# a mic that stops delivering audio must crash, not hang
+class DeadStream:
+    def __init__(self, **kw): self.device = "fake"
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+sys.modules["sounddevice"] = types.SimpleNamespace(RawInputStream=DeadStream)
+try:
+    next(vs.mic_blocks())
+    raise AssertionError("dead mic did not raise")
+except RuntimeError:
+    pass
+del sys.modules["sounddevice"]
+print("config + dead mic: ok")
 
 if not shutil.which("say"):
     sys.exit(0)
@@ -53,3 +86,27 @@ for i, (text, want) in enumerate(CASES.items()):
         fails.append(text)
 assert not fails, fails
 print("end-to-end: ok")
+
+# Whole streams: several utterances in a row, with room noise between them (seconds).
+def clip(text):
+    aiff, wav = tmp / "s.aiff", tmp / "s.wav"
+    subprocess.run(["say", "-o", aiff, text], check=True)
+    subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff, wav], check=True)
+    return np.frombuffer(wave.open(str(wav)).readframes(10**8), np.int16)
+noise = lambda s: np.random.default_rng(1).normal(0, 25, int(s * vs.RATE)).astype(np.int16)
+def stream_intents(*parts):
+    a = np.concatenate([clip(p) if isinstance(p, str) else noise(p) for p in parts]).tobytes()
+    events = []
+    vs.run(((0.0, a[i:i + 1600]) for i in range(0, len(a), 1600)), events.append, cfg)
+    return [e["intent"] for e in events]
+STREAMS = [
+    ((1, "Stop!", 1, "Proceed.", 1, "Stop suction.", 1, "Stop!", 1), ["STOP", "PROCEED", "STOP"]),
+    ((1, "Can you pass the clamp?", 0.35, "Stop!", 1), ["STOP"]),   # stop right after other speech
+    ((1, "Stop stop stop stop stop!", 1), ["STOP"]),                # panicked repetition
+    ((1, "Stop! [[slnc 350]] Stop! [[slnc 350]] Stop!", 1), ["STOP"] * 3),
+]
+for parts, want in STREAMS:
+    got = stream_intents(*parts)
+    print(f"{'ok  ' if got == want else 'FAIL'} {parts} -> {got}")
+    assert got == want, (parts, got)
+print("streams: ok")

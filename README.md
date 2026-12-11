@@ -38,14 +38,15 @@ on `--topic` (default `/voice_stop/command`). As a library: `voice_stop.run(voic
 
 ## How it works
 
-1. **Endpointing / VAD.** An energy VAD (threshold `silence_ratio` × noise floor, the 10th-percentile RMS of the last 5 s) ends an utterance
-   after `endpoint_silence_s` (0.3 s) of quiet, but only if Vosk's partial result so far is nothing but command
-   words. Everything else waits for Kaldi's own endpointer (~0.5-0.8 s; vosk 0.3.44 on macOS can't tune it).
-   Synthetic tests: a 100 ms pause in "stop … suction" doesn't split it; 200 ms does.
+1. **Endpointing / VAD.** An energy VAD (threshold `silence_ratio` × noise floor, the 10th-percentile RMS of the last 5 s)
+   ends an utterance at any pause of `endpoint_silence_s` (0.3 s), so "…pass the clamp. Stop!" splits and fires.
+   Kaldi's own endpointer (~0.5-0.8 s; not tunable on vosk 0.3.44 for macOS) is the fallback when noise never drops.
+   Synthetic tests: a 100-150 ms pause next to a command doesn't split the sentence; 250 ms does.
 2. **Constrained ASR.** Vosk small English model, decoding only against the phrases in `commands.json` plus `[unk]`.
    Any word that isn't a command comes out as `[unk]`.
 3. **Rule layer** (`classify`). Fires only if the whole utterance is command phrases of a single intent,
-   every word's confidence is at least `min_conf`, and it lasts at most `max_utterance_s`. So `stop [unk]` is rejected.
+   every word's confidence is at least `min_conf`. So `stop [unk]` is rejected, and "stop stop stop stop" fires.
+   At startup, a phrase in two intents or a word the model doesn't know is an error (Vosk would silently drop it).
 4. **Sink.** ROS 2 publisher, stdout, or your callback.
 
 Intents follow the team's stop protocol: `STOP` (stop/hold/halt/wait/pause/freeze → PAUSED, robot says "Stopping"),
@@ -63,8 +64,14 @@ Gate 2B allows 2 s end to end for the full freeze, so the robot's braking time c
 
 ## Open questions
 
-- **The pause is the whole trick.** "Stop … suction" with a gap over ~0.2 s fires on "stop".
-  `endpoint_silence_s` trades latency against this; 0.3 s is tuned on synthetic speech only, so retune with real voices.
+- **The pause is the whole trick.** "Standalone" means a pause of ~0.25 s or more on both sides. So
+  "hold … the retractor" or "good to … stop" with that pause fires a STOP. This leans toward stopping on purpose:
+  a missed stop fails Gate 2B, while a false stop only pauses the robot. Tune `endpoint_silence_s` with real voices.
+- **Fails loudly:** a mic that stops delivering audio crashes the process after 2 s (run it under a supervisor that
+  restarts it), 3 s of all-zero audio (mic access denied) logs a warning, and so do dropped-audio overflows and
+  `--sink auto` falling back to stdout when ROS 2 isn't sourced.
+- **No state machine here.** Every standalone command is published, including repeats; the robot side must treat
+  STOP as idempotent and decide whether PROCEED is valid in its current state.
 - **OR noise** (masks, suction, ~7 voices) is untested. Next steps if it struggles: a dedicated close-talk mic,
   a real VAD (Silero, ONNX) gating Vosk, and testing with recorded OR-like noise (no human speech recordings).
 - **Crosstalk:** a bystander saying "wait!" will stop the robot. Probably the desired safety bias, but worth confirming with the team.

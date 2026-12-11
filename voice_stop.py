@@ -34,7 +34,12 @@ def log(msg):
 
 def load_config(path=HERE / "commands.json"):
     cfg = json.loads(Path(path).read_text())
-    cfg["phrases"] = {p: intent for intent, ps in cfg["intents"].items() for p in ps}
+    cfg["phrases"] = {}
+    for intent, ps in cfg["intents"].items():
+        for p in ps:
+            p = " ".join(p.lower().split())  # Vosk outputs lowercase words
+            if cfg["phrases"].setdefault(p, intent) != intent:
+                raise ValueError(f"{path}: phrase {p!r} is in two intents")
     cfg["max_phrase_words"] = max(len(p.split()) for p in cfg["phrases"])
     return cfg
 
@@ -48,8 +53,6 @@ def classify(words, cfg):
         return None, "non-command words"
     if min(w["conf"] for w in words) < cfg["min_conf"]:
         return None, "low confidence"
-    if words[-1]["end"] - words[0]["start"] > cfg["max_utterance_s"]:
-        return None, "too long"
     intents, i = set(), 0
     while i < len(toks):  # greedy longest-phrase parse
         for n in range(cfg["max_phrase_words"], 0, -1):
@@ -67,8 +70,13 @@ def classify(words, cfg):
 
 def make_recognizer(cfg, model_path=DEFAULT_MODEL):
     vosk.SetLogLevel(-1)
+    model = vosk.Model(str(model_path))  # raises if the model folder is missing or broken
+    # Vosk silently drops grammar words the model doesn't know, so such a command could never fire.
+    missing = sorted({w for p in cfg["phrases"] for w in p.split() if model.vosk_model_find_word(w) < 0})
+    if missing:
+        raise ValueError(f"words not in the model's vocabulary, so they could never fire: {missing}")
     grammar = sorted(cfg["phrases"]) + ["[unk]"]
-    rec = vosk.KaldiRecognizer(vosk.Model(str(model_path)), RATE, json.dumps(grammar))
+    rec = vosk.KaldiRecognizer(model, RATE, json.dumps(grammar))
     rec.SetWords(True)
     # t_start_max, t_end (trailing silence that closes an utterance), t_max.
     # vosk 0.3.44 (latest macOS wheel) lacks this; run() then ends utterances early with its own energy VAD.
@@ -84,6 +92,7 @@ def run(blocks, on_event, cfg, model_path=DEFAULT_MODEL, verbose=False):
     quiet = 0.0  # seconds of trailing silence
     recent = collections.deque(maxlen=100)  # last 5 s of block RMS, for the noise floor
     loud_pos = 0.0  # stream seconds at the end of the last non-silent block = end of speech
+    zeros = 0.0  # seconds of continuous digital silence (macOS gives all-zero audio when mic access is denied)
     for wall, data in blocks:
         dur = len(data) / 2 / RATE
         pos += dur
@@ -93,16 +102,24 @@ def run(blocks, on_event, cfg, model_path=DEFAULT_MODEL, verbose=False):
         rms = float(np.sqrt(np.mean(np.frombuffer(data, np.int16).astype(np.float32) ** 2)))
         if rms >= 1:
             recent.append(rms)
+            zeros = 0.0
+        else:
+            zeros += dur
+            if zeros >= 3 and zeros - dur < 3:
+                log("WARNING: 3 s of pure digital silence. Is the mic muted, or mic access denied in "
+                    "System Settings > Privacy & Security > Microphone? Nothing can be detected.")
         floor = float(np.percentile(recent, 10)) if recent else 0.0
         quiet = quiet + dur if rms < max(floor * cfg["silence_ratio"], 50) else 0.0
         if not quiet:
             if verbose and pos - loud_pos > cfg["endpoint_silence_s"] + dur:
                 log(f"speech start      rms {rms:.0f}, noise floor {floor:.0f}")
             loud_pos = pos
+        early = False
         if rec.AcceptWaveform(data):  # Kaldi's own endpoint (slow on vosk 0.3.44, ~0.5-0.8 s)
             words = json.loads(rec.Result()).get("result", [])
-        elif quiet >= cfg["endpoint_silence_s"] and _only_commands(rec, cfg):
-            words = json.loads(rec.FinalResult()).get("result", [])  # fire early, resets rec
+        elif quiet >= cfg["endpoint_silence_s"] and json.loads(rec.PartialResult()).get("partial"):
+            # Any pause >= endpoint_silence_s ends the utterance, so "...pass the clamp. Stop!" splits and fires.
+            words, early = json.loads(rec.FinalResult()).get("result", []), True  # resets rec
         else:
             continue
         intent, reason = classify(words, cfg)
@@ -117,14 +134,9 @@ def run(blocks, on_event, cfg, model_path=DEFAULT_MODEL, verbose=False):
             heard = " ".join(f"{w['word']}({w['conf']:.2f})" for w in words if w["word"] != "[unk]")
             n = sum(w["word"] == "[unk]" for w in words)
             what = (heard or "-") + (f" + {n} other word(s)" if n else "")
-            how = "early, after short silence" if quiet >= cfg["endpoint_silence_s"] else "Kaldi endpoint"
+            how = "early, after short silence" if early else "Kaldi endpoint"
             log(f"FIRED {intent:7}   {what}  latency {latency:.2f}s ({how})" if intent
                 else f"ignored           {what}  [{reason}]")
-
-
-def _only_commands(rec, cfg):
-    toks = json.loads(rec.PartialResult()).get("partial", "").split()
-    return bool(toks) and "[unk]" not in toks
 
 
 def with_transcript(blocks, model_path=DEFAULT_MODEL):
@@ -146,7 +158,8 @@ def with_transcript(blocks, model_path=DEFAULT_MODEL):
     t = threading.Thread(target=work, daemon=True)
     t.start()
     for wall, data in blocks:
-        q.put(data)
+        if t.is_alive():  # if the transcript thread died, stop queueing audio it will never read
+            q.put(data)
         yield wall, data
     q.put(None)  # end of input (wav): let the transcript catch up
     t.join()
@@ -155,12 +168,20 @@ def with_transcript(blocks, model_path=DEFAULT_MODEL):
 def mic_blocks(device=None):
     import sounddevice as sd
     q = queue.Queue()
-    cb = lambda data, frames, t, status: q.put((time.monotonic(), bytes(data)))
+
+    def cb(data, frames, t, status):
+        if status:  # e.g. input overflow: audio was dropped
+            log(f"WARNING: audio input {status}")
+        q.put((time.monotonic(), bytes(data)))
+
     with sd.RawInputStream(samplerate=RATE, blocksize=BLOCK, device=device,
-                           channels=1, dtype="int16", callback=cb):
-        print("listening... (Ctrl-C to quit)", file=sys.stderr, flush=True)
+                           channels=1, dtype="int16", callback=cb) as stream:
+        log(f"listening on {stream.device!r} ... (Ctrl-C to quit)")
         while True:
-            yield q.get()
+            try:
+                yield q.get(timeout=2)
+            except queue.Empty:  # unplugged/failed device: crash loudly instead of hanging forever
+                raise RuntimeError("no audio from the mic for 2 s; device unplugged or stream failed")
 
 
 def wav_blocks(path):
@@ -180,14 +201,17 @@ def make_sink(kind, topic):
             import rclpy  # noqa: F401
             kind = "ros"
         except ImportError:
+            log("WARNING: rclpy not importable (ROS 2 not sourced?), events go to stdout only, NOT to the robot")
             kind = "stdout"
     if kind == "ros":
         # ponytail: std_msgs/String with JSON payload until the team picks a topic/message type
         import rclpy
         from std_msgs.msg import String
         rclpy.init()
-        pub = rclpy.create_node("voice_stop").create_publisher(String, topic, 10)
-        return lambda ev: pub.publish(String(data=json.dumps(ev)))
+        node = rclpy.create_node("voice_stop")
+        pub = node.create_publisher(String, topic, 10)
+        log(f"publishing to ROS 2 topic {topic}")
+        return lambda ev, _node=node: pub.publish(String(data=json.dumps(ev)))  # _node keeps the node alive
     return lambda ev: print(json.dumps(ev), flush=True)
 
 
