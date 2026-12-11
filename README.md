@@ -38,7 +38,7 @@ on `--topic` (default `/voice_stop/command`). As a library: `voice_stop.run(voic
 
 ## How it works
 
-1. **Endpointing / VAD.** An energy VAD with an adaptive noise floor (`silence_ratio` × floor) ends an utterance
+1. **Endpointing / VAD.** An energy VAD (threshold `silence_ratio` × noise floor, the 10th-percentile RMS of the last 5 s) ends an utterance
    after `endpoint_silence_s` (0.3 s) of quiet, but only if Vosk's partial result so far is nothing but command
    words. Everything else waits for Kaldi's own endpointer (~0.5-0.8 s; vosk 0.3.44 on macOS can't tune it).
    Synthetic tests: a 100 ms pause in "stop … suction" doesn't split it; 200 ms does.

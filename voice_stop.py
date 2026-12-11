@@ -5,6 +5,7 @@ Pipeline: mic -> Vosk endpointer (VAD) -> Vosk ASR constrained to the command gr
 -> rule: utterance must be nothing but phrases of one intent -> event sink (ROS 2 / stdout / callback).
 """
 import argparse
+import collections
 import json
 import queue
 import sys
@@ -80,15 +81,19 @@ def run(blocks, on_event, cfg, model_path=DEFAULT_MODEL, verbose=False):
     """blocks: iterable of (wall_time_at_block_end, int16 mono 16 kHz bytes)."""
     rec = make_recognizer(cfg, model_path)
     pos = 0.0  # stream seconds at end of current block
-    floor, quiet = 100.0, 0.0  # noise-floor RMS estimate, seconds of trailing silence
+    quiet = 0.0  # seconds of trailing silence
+    recent = collections.deque(maxlen=100)  # last 5 s of block RMS, for the noise floor
     loud_pos = 0.0  # stream seconds at the end of the last non-silent block = end of speech
     for wall, data in blocks:
         dur = len(data) / 2 / RATE
         pos += dur
-        # Energy VAD with an adaptive noise floor: drops at once, rises slowly with steady noise.
+        # Energy VAD. Noise floor = 10th percentile of the last 5 s, so it follows steady noise but not speech.
+        # Digital-zero blocks (mic warm-up, wav padding) are left out so they can't pin the floor at 0.
         # ponytail: energy VAD; swap in Silero VAD if OR noise (suction, voices) keeps it "loud".
         rms = float(np.sqrt(np.mean(np.frombuffer(data, np.int16).astype(np.float32) ** 2)))
-        floor = rms if rms < floor else floor + 0.001 * (rms - floor)
+        if rms >= 1:
+            recent.append(rms)
+        floor = float(np.percentile(recent, 10)) if recent else 0.0
         quiet = quiet + dur if rms < max(floor * cfg["silence_ratio"], 50) else 0.0
         if not quiet:
             if verbose and pos - loud_pos > cfg["endpoint_silence_s"] + dur:
@@ -162,7 +167,8 @@ def wav_blocks(path):
     with wave.open(str(path)) as w:
         assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (RATE, 1, 2), \
             f"{path}: need 16 kHz mono int16"
-        pad = b"\0" * RATE * 2  # 1 s of silence each side, as a live mic stream would have
+        # 1 s each side of quiet noise (rms ~25, what a MacBook mic reads in a quiet room), as a live stream has
+        pad = np.random.default_rng(0).normal(0, 25, RATE).astype(np.int16).tobytes()
         audio = pad + w.readframes(w.getnframes()) + pad
     for i in range(0, len(audio), BLOCK * 2):
         yield time.monotonic(), audio[i:i + BLOCK * 2]
