@@ -36,6 +36,38 @@ Output is one JSON line per command:
 `--sink ros` (auto-selected when `rclpy` imports) publishes the same JSON as `std_msgs/String`
 on `--topic` (default `/voice_stop/command`). As a library: `voice_stop.run(voice_stop.mic_blocks(), my_callback, voice_stop.load_config())`.
 
+## Test set
+
+Synthetic, so no human voice data: 1,275 clips from 16 macOS `say` voices at 2 speaking rates. They cover
+16 commands, 22 hard negatives ("stop suction", "freeze the frame", "please" next to a pause…) and 2 known-limit
+cases with a long pause. Each noise condition plays every clip back to back in one continuous stream, as the live mic
+would hear it. Noise is mixed at run time: mains hum, suction (band noise with surges and gurgle bursts), and babble
+(overlapping synthetic chatter), with a surgical-mask muffle option. Audio (~60 MB) is generated, not committed.
+
+```bash
+.venv/bin/python testset/testset.py make                      # ~4 min, once
+.venv/bin/python testset/testset.py run                       # ~2 min, all conditions
+.venv/bin/python testset/testset.py run --quick -c clean babble10 --show   # quick, list every failure
+.venv/bin/python testset/testset.py run --config tuned.json   # compare a tuning without editing commands.json
+```
+
+Baseline (commit with this README), commands caught / false stops on 700 hard negatives:
+
+| condition      | commands caught | false stops | latency p50 / p95 |
+|----------------|-----------------|-------------|-------------------|
+| clean          | 98.0%           | 58          | 0.32 / 0.34 s     |
+| hum 10 dB      | 97.1%           | 67          | 0.16 / 0.27 s     |
+| suction 20 dB  | 90.8%           | 135         | 0.25 / 0.32 s     |
+| suction 10 dB  | 67.7%           | 164         | 0.20 / 0.29 s     |
+| suction 5 dB   | 43.2%           | 165         | 0.14 / 0.25 s     |
+| babble 20 dB   | 95.3%           | 57          | 0.24 / 0.32 s     |
+| babble 10 dB   | 50.5%           | 79          | 0.20 / 0.31 s     |
+| babble 5 dB    | 19.2%           | 78          | 0.14 / 0.27 s     |
+| mask + suction 10 dB | 54.2%     | 199         | 0.21 / 0.29 s     |
+
+Latency is from the end of the clean speech to the event. In noise the word's quiet tail is masked, so it reads lower.
+Takeaway: fine in a quiet room, poor below ~20 dB SNR. A close-talk mic and a real keyword spotter are the next levers.
+
 ## How it works
 
 1. **Endpointing / VAD.** An energy VAD (threshold `silence_ratio` × noise floor, the 10th-percentile RMS of the last 5 s)
