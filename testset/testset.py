@@ -4,6 +4,7 @@
   .venv/bin/python testset/testset.py make            # ~1000 labeled clips + babble noise into testset/audio/
   .venv/bin/python testset/testset.py run             # misses, false stops, latency per noise condition
   .venv/bin/python testset/testset.py run --quick -c clean babble10 --show
+  .venv/bin/python testset/testset.py listen babble10 -n 20   # hear exactly what the detector hears
 
 Each condition plays every clip back to back in ONE continuous stream (1.2 s of noise between clips),
 the way the live listener hears it, and attributes each event to the clip it follows.
@@ -200,7 +201,7 @@ def run_condition(name, rows, cfg, seed=0):
     for p, ev in events:  # an event belongs to the last clip whose speech had started
         i = max(np.searchsorted(starts, p, side="right") - 1, 0)
         per_clip[i].append((p, ev))
-    return [score(r, evs, spans[i][1]) for i, (r, evs) in enumerate(zip(rows, per_clip))]
+    return [score(r, evs, spans[i][1]) for i, (r, evs) in enumerate(zip(rows, per_clip))], pcm, spans
 
 
 def score(r, evs, speech_end):
@@ -242,7 +243,7 @@ def run(args):
     cfg = vs.load_config(args.config)
     out = []
     for name in args.conditions:
-        res = run_condition(name, rows, cfg)
+        res = run_condition(name, rows, cfg)[0]
         report(name, res, args.show)
         out += [{"condition": name, **r} for r in res]
     if args.csv:
@@ -250,6 +251,30 @@ def run(args):
             w = csv.DictWriter(f, fieldnames=list(out[0]))
             w.writeheader()
             w.writerows(out)
+
+
+def listen(args):
+    """Write the exact stream the detector hears for one condition, plus an Audacity label track."""
+    rows = list(csv.DictReader(open(AUDIO / "manifest.csv")))
+    random.Random(1).shuffle(rows)
+    rows = rows[: args.n]
+    out = AUDIO / "listen"
+    out.mkdir(exist_ok=True)
+    res, pcm, spans = run_condition(args.condition, rows, vs.load_config(args.config))
+    wav = out / f"{args.condition}.wav"
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(1), w.setsampwidth(2), w.setframerate(RATE)
+        w.writeframes(pcm)
+    labels = out / f"{args.condition}.labels.txt"  # Audacity: File > Import > Labels
+    with open(labels, "w") as f:
+        for r, (a, b) in zip(res, spans):
+            want = r["intent"] or "nothing"
+            f.write(f"{a / RATE:.2f}\t{b / RATE:.2f}\t{r['text']}  | want {want}, got {r['got'] or 'nothing'}"
+                    f"  [{r['outcome'].upper()}]  {r['voice']} r{r['rate']}\n")
+    for r, (a, _) in zip(res, spans):
+        mark = "  " if r["outcome"] in ("hit", "ok") else "XX"
+        print(f"{mark} {a / RATE:7.2f}s  {r['text']!r:45} want {r['intent'] or '-':8} got {r['got'] or '-':8} {r['voice']}")
+    print(f"\n{wav}\n{labels}")
 
 
 def main():
@@ -262,8 +287,12 @@ def main():
     r.add_argument("--show", action="store_true", help="list every miss and false stop")
     r.add_argument("--config", default=vs.HERE / "commands.json", help="try tuned settings without editing")
     r.add_argument("--csv", help="write per-clip results here")
+    li = sub.add_parser("listen", help="write one condition's stream as a wav you can play")
+    li.add_argument("condition", choices=list(CONDITIONS))
+    li.add_argument("-n", type=int, default=20, help="number of clips")
+    li.add_argument("--config", default=vs.HERE / "commands.json")
     a = ap.parse_args()
-    make(a) if a.cmd == "make" else run(a)
+    {"make": make, "run": run, "listen": listen}[a.cmd](a)
 
 
 if __name__ == "__main__":

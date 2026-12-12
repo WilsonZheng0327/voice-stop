@@ -49,7 +49,11 @@ would hear it. Noise is mixed at run time: mains hum, suction (band noise with s
 .venv/bin/python testset/testset.py run                       # ~2 min, all conditions
 .venv/bin/python testset/testset.py run --quick -c clean babble10 --show   # quick, list every failure
 .venv/bin/python testset/testset.py run --config tuned.json   # compare a tuning without editing commands.json
+.venv/bin/python testset/testset.py listen babble10 -n 20     # wav of what the detector hears + Audacity labels
 ```
+
+Clean clips are in `testset/audio/` and labeled in `testset/audio/manifest.csv` (file, text spoken, expected intent,
+category, voice, rate).
 
 Baseline (commit with this README), commands caught / false stops on 700 hard negatives:
 
