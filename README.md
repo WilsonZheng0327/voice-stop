@@ -83,6 +83,20 @@ suppression (`word_gap_s` 0.15, `denoise` 3.0), scored on held-out voices and ph
 | babble 10 dB   | 49.4 / 36.3%   | 53.1 / 42.9%  | 16.6 / 14.4%  | 17.9 / 14.2% | 0.47 s |
 | mask + suction 10 dB | 49.4 / 47.5% | 65.2 / 63.5% | 32.7 / 39.1% | 34.9 / 26.2% | 0.89 s |
 
+Keyword spotters, same held-out set, same standalone check and noise suppression (`testset/kws_stop.py`,
+evaluation only, not wired in). Commands caught (short / long), false stops (short / long negatives):
+
+| condition | Vosk (tuned) | sherpa-onnx KWS 3.3M | openWakeWord front end + our head |
+|-----------|--------------|----------------------|-----------------------------------|
+| clean         | 91.6 / 88.7%, false 12.0 / 6.4% | 44.9 / 61.8%, false 28.4 / 9.0% | 47.8 / 55.0%, false 25.8 / 15.4% |
+| suction 10 dB | 75.0 / 75.5%, false 30.0 / 23.2% | 24.7 / 45.4%, false 19.9 / 15.2% | 19.1 / 30.5%, false 19.1 / 18.2% |
+| babble 10 dB  | 53.9 / 44.1%, false 15.6 / 14.2% | 34.8 / 42.2%, false 36.9 / 39.9% | 22.8 / 33.7%, false 35.5 / 33.9% |
+| mask + suction | 66.0 / 62.9%, false 32.3 / 25.7% | 20.2 / 35.4%, false 19.1 / 15.7% | 23.6 / 28.8%, false 17.2 / 18.2% |
+
+Latency p95: Vosk 0.4-0.9 s, the spotters 0.7-1.25 s. sherpa-onnx alone misses short words in clean audio
+("halt" 1 of 16). The openWakeWord head (`testset/kws/`) is trained on Piper LibriTTS-R synthetic speech plus the
+dev split only; it has no real-speech negatives. Neither beats Vosk, so Vosk stays.
+
 Tried and dropped: the 0.22 lgraph Vosk model (no better in suction, worse in babble), `min_conf` 0.8/0.9
 (loses commands, barely cuts false stops), firing on partial results mid-utterance (worse recall and latency).
 
