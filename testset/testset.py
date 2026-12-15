@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synthetic regression test set for voice_stop (macOS only: uses `say`, no human voice data).
+"""Synthetic regression test set for voice_stop (macOS `say` + Voxtral TTS voices, no human voice data).
 
   .venv/bin/python testset/testset.py make            # ~1000 labeled clips + babble noise into testset/audio/
   .venv/bin/python testset/testset.py run             # misses, false stops, latency per noise condition
@@ -9,9 +9,15 @@
 Each condition plays every clip back to back in ONE continuous stream (1.2 s of noise between clips),
 the way the live listener hears it, and attributes each event to the clip it follows.
 Audio is generated, so testset/audio/ stays out of git; the labels below are the versioned part.
+"vx:" voices come from a Voxtral-4B-TTS server (SGLang Omni), e.g. on radix2 behind a tunnel:
+  ssh -N -L 8123:localhost:8123 radix2 &      # VOXTRAL_URL overrides http://localhost:8123
 """
 import argparse
 import csv
+import json
+import os
+import re
+import urllib.request
 import random
 import subprocess
 import sys
@@ -30,9 +36,16 @@ AUDIO = HERE / "audio"
 RATE = vs.RATE
 
 # The realistic-sounding English voices that ship with macOS (novelty voices left out).
-VOICES = ["Samantha", "Daniel", "Karen", "Moira", "Rishi", "Tessa", "Fred", "Ralph",
+SAY_VOICES = ["Samantha", "Daniel", "Karen", "Moira", "Rishi", "Tessa", "Fred", "Ralph",
           "Eddy (English (US))", "Flo (English (UK))", "Reed (English (US))", "Sandy (English (UK))",
           "Shelley (English (US))", "Rocko (English (UK))", "Grandpa (English (US))", "Tara"]
+# Voxtral's 20 preset voices all speaking English; the non-English presets give accented English.
+VX_VOICES = ["vx:" + v for v in [
+    "casual_male", "casual_female", "cheerful_female", "neutral_male", "neutral_female",
+    "fr_male", "fr_female", "es_male", "es_female", "de_male", "de_female", "it_male", "it_female",
+    "pt_male", "pt_female", "nl_male", "nl_female", "hi_male", "hi_female", "ar_male"]]
+VOICES = SAY_VOICES + VX_VOICES  # append only: the index is in each clip's file name
+VOXTRAL_URL = os.environ.get("VOXTRAL_URL", "http://localhost:8123")
 QUICK_VOICES = VOICES[:4]
 RATES = [175, 240]  # words per minute: normal, hurried
 
@@ -70,9 +83,17 @@ CHATTER = [  # babble source: no command words, so babble itself should never fi
 
 def to_wav(text, voice, rate, out):
     with tempfile.TemporaryDirectory() as d:
-        aiff = Path(d) / "a.aiff"
-        subprocess.run(["say", "-v", voice, "-r", str(rate), "-o", aiff, text], check=True)
-        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff, out], check=True)
+        src = Path(d) / "a.aiff"
+        if voice.startswith("vx:"):  # Voxtral has no pause markup: a [[slnc]] becomes "..."
+            src = Path(d) / "a.wav"
+            body = {"model": "mistralai/Voxtral-4B-TTS-2603", "voice": voice[3:], "speed": rate / RATES[0],
+                    "input": re.sub(r"\s*\[\[slnc \d+\]\]\s*", " ... ", text)}
+            req = urllib.request.Request(VOXTRAL_URL + "/v1/audio/speech", json.dumps(body).encode(),
+                                         {"Content-Type": "application/json"})
+            src.write_bytes(urllib.request.urlopen(req, timeout=120).read())
+        else:
+            subprocess.run(["say", "-v", voice, "-r", str(rate), "-o", src, text], check=True)
+        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", src, out], check=True)
 
 
 def read_wav(path):
@@ -93,7 +114,7 @@ def make(args):
                     jobs.append((text, voice, rate, path))
     # babble: 4 overlapping tracks of chatter from random voices, ~60 s
     rng = random.Random(0)
-    bab = [(t, rng.choice(VOICES), 190, AUDIO / f"chatter_{i:02d}.wav") for i, t in enumerate(CHATTER * 3)]
+    bab = [(t, rng.choice(SAY_VOICES), 190, AUDIO / f"chatter_{i:02d}.wav") for i, t in enumerate(CHATTER * 3)]
     jobs += [j for j in bab if not j[3].exists()]
     print(f"generating {len(jobs)} clips with `say` ...", file=sys.stderr)
     with ThreadPoolExecutor(8) as ex:
@@ -239,6 +260,8 @@ def run(args):
     rows = list(csv.DictReader(open(AUDIO / "manifest.csv")))
     if args.quick:
         rows = [r for r in rows if r["voice"] in QUICK_VOICES]
+    if args.engine:
+        rows = [r for r in rows if r["voice"].startswith("vx:") == (args.engine == "voxtral")]
     random.Random(1).shuffle(rows)  # mixed order, so each clip follows varied speech, like real use
     cfg = vs.load_config(args.config)
     out = []
@@ -284,6 +307,7 @@ def main():
     r = sub.add_parser("run")
     r.add_argument("-c", "--conditions", nargs="+", default=list(CONDITIONS), choices=list(CONDITIONS))
     r.add_argument("--quick", action="store_true", help=f"only {len(QUICK_VOICES)} voices")
+    r.add_argument("--engine", choices=["say", "voxtral"], help="only clips from this TTS")
     r.add_argument("--show", action="store_true", help="list every miss and false stop")
     r.add_argument("--config", default=vs.HERE / "commands.json", help="try tuned settings without editing")
     r.add_argument("--csv", help="write per-clip results here")
