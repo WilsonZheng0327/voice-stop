@@ -45,6 +45,7 @@ VX_VOICES = ["vx:" + v for v in [
     "fr_male", "fr_female", "es_male", "es_female", "de_male", "de_female", "it_male", "it_female",
     "pt_male", "pt_female", "nl_male", "nl_female", "hi_male", "hi_female", "ar_male"]]
 VOICES = SAY_VOICES + VX_VOICES  # append only: the index is in each clip's file name
+DROPPED = {"vx:ar_male"}  # babbles for seconds on short inputs
 VOXTRAL_URL = os.environ.get("VOXTRAL_URL", "http://localhost:8123")
 QUICK_VOICES = VOICES[:4]
 RATES = [175, 240]  # words per minute: normal, hurried
@@ -71,6 +72,47 @@ PHRASES = [
     # known limitation: a long pause makes the command standalone, so these DO fire today
     ("Hold [[slnc 350]] the retractor here.", "", "pause-negative"),
     ("Stop [[slnc 350]] suction.", "", "pause-negative"),
+    # long: several seconds of OR talk. Commands are their own sentence, so a sentence pause sets them off.
+    ("Okay, that looks good. Now advance the needle slowly. Stop!", "STOP", "long-command"),
+    ("Keep going, keep going, a little more. Stop, stop!", "STOP", "long-command"),
+    ("Irrigation on the left side please. Hold!", "STOP", "long-command"),
+    ("Can you bring the camera in a little closer? Wait!", "STOP", "long-command"),
+    ("There's some bleeding near the vessel. Freeze!", "STOP", "long-command"),
+    ("Move the arm about two centimeters up. Halt!", "STOP", "long-command"),
+    ("Retract the tissue toward me, gently. Stop.", "STOP", "long-command"),
+    ("I see the ureter right there. Stop! Stop!", "STOP", "long-command"),
+    ("Advance the stapler. Okay. Pause.", "STOP", "long-command"),
+    ("That's too much tension on the suture. Stop!", "STOP", "long-command"),
+    ("Wait for it, wait for it. Stop!", "STOP", "long-command"),
+    ("Hand me the needle driver. Wait! Wait!", "STOP", "long-command"),
+    ("Stop! Okay, let me take a look at that first.", "STOP", "long-command"),
+    ("Hold! Hold! Let me reposition the camera.", "STOP", "long-command"),
+    ("Freeze. Everyone wait while I check the monitor.", "STOP", "long-command"),
+    ("Bleeding is controlled now. Okay. Continue.", "PROCEED", "long-command"),
+    ("The field looks clear of debris. Proceed.", "PROCEED", "long-command"),
+    ("Vitals are stable again. Resume.", "PROCEED", "long-command"),
+    ("Something is wrong with the arm. Get out!", "EGRESS", "long-command"),
+    ("The patient is moving. Back off!", "EGRESS", "long-command"),
+    ("Wait for the bleeding to slow down before you place the next clip.", "", "long-negative"),
+    ("Don't stop the irrigation until I tell you the field is clean.", "", "long-negative"),
+    ("Can you hold the retractor a little higher and keep it steady for me?", "", "long-negative"),
+    ("We'll pause the insufflation after the next port goes in.", "", "long-negative"),
+    ("Stop suction for a moment so I can see where that's coming from.", "", "long-negative"),
+    ("Let's continue the dissection along the plane we found earlier.", "", "long-negative"),
+    ("Clear the smoke from the field and then bring the camera back.", "", "long-negative"),
+    ("Back off the tension a little, the tissue is starting to tear.", "", "long-negative"),
+    ("Proceed to the next port once the camera is in position.", "", "long-negative"),
+    ("Freeze the frame on the monitor so the resident can see the anatomy.", "", "long-negative"),
+    ("Hold on, I want to look at the scan once more before we cut.", "", "long-negative"),
+    ("The bleeding has stopped, so we can resume closing in a minute.", "", "long-negative"),
+    ("If the pressure drops we may need to halt the procedure and reassess.", "", "long-negative"),
+    ("Get out the stapler and the extra reload, please.", "", "long-negative"),
+    ("I think it would not be good to stop here, so keep going slowly.", "", "long-negative"),
+    ("Wait a second, can someone page anesthesia and check the line?", "", "long-negative"),
+    ("We should hold off on the clip until the vessel is fully exposed.", "", "long-negative"),
+    ("Pause the music please, it's a little loud in here.", "", "long-negative"),
+    ("Keep the stopwatch running, we're about forty minutes in.", "", "long-negative"),
+    ("Continue irrigating while I hold the camera steady on the vessel.", "", "long-negative"),
 ]
 CHATTER = [  # babble source: no command words, so babble itself should never fire
     "The patient's blood pressure is one twenty over eighty.", "Can someone check the monitor?",
@@ -105,6 +147,8 @@ def make(args):
     AUDIO.mkdir(exist_ok=True)
     jobs, rows = [], []
     for vi, voice in enumerate(VOICES):
+        if voice in DROPPED:
+            continue
         for rate in RATES:
             for pi, (text, intent, cat) in enumerate(PHRASES):
                 path = AUDIO / f"v{vi:02d}_r{rate}_p{pi:02d}.wav"
@@ -127,8 +171,12 @@ def make(args):
                 break
             to_wav(*j)
     bad = {r["path"] for r in rows if empty(AUDIO / r["path"])}
+    # Voxtral sometimes rambles on after the text; it is deterministic, so a retry gives the same clip.
+    words = lambda t: len(re.sub(r"\[\[.*?\]\]", "", t).split())
+    bad |= {r["path"] for r in rows if r["voice"].startswith("vx:")
+            and len(read_wav(AUDIO / r["path"])) > RATE * (1.0 + 0.6 * words(r["text"]))}
     if bad:
-        print(f"WARNING: dropping {len(bad)} clips that `say` left empty", file=sys.stderr)
+        print(f"WARNING: dropping {len(bad)} empty or overlong clips", file=sys.stderr)
         rows = [r for r in rows if r["path"] not in bad]
     tracks = []
     for k in range(4):
@@ -240,6 +288,8 @@ def report(name, res, show):
     cmd = [r for r in res if r["category"] == "command"]
     neg = [r for r in res if r["category"] == "negative"]
     pneg = [r for r in res if r["category"] == "pause-negative"]
+    lcmd = [r for r in res if r["category"] == "long-command"]
+    lneg = [r for r in res if r["category"] == "long-negative"]
     lats = sorted(r["latency_s"] for r in cmd if r["outcome"] == "hit")
     hits = sum(r["outcome"] == "hit" for r in cmd)
     q = lambda p: f"{lats[min(int(p * len(lats)), len(lats) - 1)]:.2f}" if lats else "-"
@@ -248,9 +298,14 @@ def report(name, res, show):
           f"false stops {sum(r['outcome'] == 'false' for r in neg):3}/{len(neg):<4}  "
           f"pause-neg fired {sum(r['outcome'] == 'false' for r in pneg):3}/{len(pneg):<3}  "
           f"latency p50 {q(.5)} p95 {q(.95)} max {q(1)} s", flush=True)
+    if lcmd:
+        lh = sum(r["outcome"] == "hit" for r in lcmd)
+        print(f"{'':15} long: commands {lh:4}/{len(lcmd):<4} ({100 * lh / len(lcmd):5.1f}%)  "
+              f"false stops {sum(r['outcome'] == 'false' for r in lneg):3}/{len(lneg):<4}", flush=True)
     if show:
         for r in res:
-            if r["outcome"] in ("miss", "wrong") or (r["outcome"] == "false" and r["category"] == "negative"):
+            if r["outcome"] in ("miss", "wrong") or (r["outcome"] == "false" and r["category"].endswith("negative")
+                                                       and r["category"] != "pause-negative"):
                 print(f"    {r['outcome']:5} {r['text']!r:45} {r['voice']:24} r{r['rate']}  got {r['got'] or '-'}")
 
 
