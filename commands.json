@@ -6,5 +6,7 @@
   },
   "min_conf": 0.6,
   "endpoint_silence_s": 0.3,
-  "silence_ratio": 3.0
+  "silence_ratio": 3.0,
+  "word_gap_s": 0.15,
+  "denoise": 3.0
 }

@@ -28,7 +28,22 @@ assert vs.classify(W("get"), cfg)[0] is None                    # half a phrase
 assert vs.classify(W(*["stop"] * 6), cfg)[0] == "STOP"  # panicked repetition must fire
 low = W("stop"); low[0]["conf"] = 0.3
 assert vs.classify(low, cfg)[0] is None
+# word gaps: "...the suture. Stop!" fires on its own segment, "stop suction" said in one breath does not split
+seg = lambda words: [[w["word"] for w in g] for g in vs.segments(words, 0.15)]
+ws = [{"word": "[unk]", "start": 0.0, "end": 1.0}, {"word": "stop", "start": 1.2, "end": 1.6},
+      {"word": "[unk]", "start": 1.65, "end": 2.0}]
+assert seg(ws) == [["[unk]"], ["stop", "[unk]"]]
+assert seg([]) == [[]]
 print("rule layer: ok")
+
+# denoiser: steady noise drops, a tone that starts later passes, length is kept (an odd last block too)
+rng = np.random.default_rng(0); tt = np.arange(vs.RATE * 4) / vs.RATE
+x = (rng.normal(0, 1000, len(tt)) + 3000 * np.sin(2 * np.pi * 440 * tt) * (tt > 3)).astype(np.int16).tobytes()
+d = vs.Denoiser(over=3.0)
+y = np.frombuffer(b"".join(d(x[i:i + 1600]) for i in range(0, len(x), 1600)) + d(x[:100]), np.int16).astype(float)
+assert len(y) == len(tt), len(y)
+assert y[vs.RATE:3 * vs.RATE].std() < 600 and 1800 < y[int(3.2 * vs.RATE):].std() < 2500
+print("denoiser: ok")
 
 # config: case is normalized, a phrase in two intents or a word the model lacks fails loudly at startup
 cfgfile = Path(tempfile.mkdtemp()) / "c.json"

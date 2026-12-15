@@ -72,8 +72,24 @@ Baseline (commit with this README), commands caught / false stops on 700 hard ne
 Latency is from the end of the clean speech to the event. In noise the word's quiet tail is masked, so it reads lower.
 Takeaway: fine in a quiet room, poor below ~20 dB SNR. A close-talk mic and a real keyword spotter are the next levers.
 
+**Update 2026-12-15** (test set now also has 19 Voxtral voices and 40 long OR phrases). Word-gap split + noise
+suppression (`word_gap_s` 0.15, `denoise` 3.0), scored on held-out voices and phrases never used for tuning
+(1,956 clips). Commands caught (short / long phrase), false stops (short / long negatives):
+
+| condition      | before: caught | after: caught | before: false | after: false | after: latency p95 |
+|----------------|----------------|---------------|---------------|--------------|--------------------|
+| clean          | 91.9 / 59.1%   | 91.9 / 88.9%  | 7.1 / 1.1%    | 13.0 / 6.7%  | 0.40 s |
+| suction 10 dB  | 64.6 / 62.0%   | 73.9 / 79.3%  | 32.9 / 31.1%  | 29.4 / 21.9% | 0.90 s |
+| babble 10 dB   | 49.4 / 36.3%   | 53.1 / 42.9%  | 16.6 / 14.4%  | 17.9 / 14.2% | 0.47 s |
+| mask + suction 10 dB | 49.4 / 47.5% | 65.2 / 63.5% | 32.7 / 39.1% | 34.9 / 26.2% | 0.89 s |
+
+Tried and dropped: the 0.22 lgraph Vosk model (no better in suction, worse in babble), `min_conf` 0.8/0.9
+(loses commands, barely cuts false stops), firing on partial results mid-utterance (worse recall and latency).
+
 ## How it works
 
+0. **Noise suppression** (`denoise`, over-subtraction factor; 0 = off). Streaming spectral subtraction against a
+   per-frequency noise floor (10th percentile of the last 3 s), 25 ms extra delay. Helps steady noise like suction.
 1. **Endpointing / VAD.** An energy VAD (threshold `silence_ratio` × noise floor, the 10th-percentile RMS of the last 5 s)
    ends an utterance at any pause of `endpoint_silence_s` (0.3 s), so "…pass the clamp. Stop!" splits and fires.
    Kaldi's own endpointer (~0.5-0.8 s; not tunable on vosk 0.3.44 for macOS) is the fallback when noise never drops.
@@ -82,6 +98,10 @@ Takeaway: fine in a quiet room, poor below ~20 dB SNR. A close-talk mic and a re
    Any word that isn't a command comes out as `[unk]`.
 3. **Rule layer** (`classify`). Fires only if the whole utterance is command phrases of a single intent,
    every word's confidence is at least `min_conf`. So `stop [unk]` is rejected, and "stop stop stop stop" fires.
+   With `word_gap_s`, an utterance is first split wherever its words are that far apart, and each piece is judged on
+   its own: "…on the suture. Stop!" fires even when the pause before "Stop" is too short to end the utterance.
+   Cost: "stop … suction" with a small hesitation can now fire. A command followed by more talk ("Stop! Okay, let
+   me…") fires only when the utterance ends.
    At startup, a phrase in two intents or a word the model doesn't know is an error (Vosk would silently drop it).
 4. **Sink.** ROS 2 publisher, stdout, or your callback.
 

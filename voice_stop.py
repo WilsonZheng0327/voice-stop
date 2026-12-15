@@ -44,6 +44,18 @@ def load_config(path=HERE / "commands.json"):
     return cfg
 
 
+def segments(words, gap):
+    """Split an utterance where the words are at least `gap` s apart, so "...on the suture. Stop!" gives
+    "stop" a segment of its own when the pause before it is too short to end the utterance."""
+    out = []
+    for w in words:
+        if out and w["start"] - out[-1][-1]["end"] < gap:
+            out[-1].append(w)
+        else:
+            out.append([w])
+    return out or [[]]
+
+
 def classify(words, cfg):
     """words: Vosk word dicts (word, conf, start, end). Returns (intent, reason)."""
     toks = [w["word"] for w in words]
@@ -66,6 +78,39 @@ def classify(words, cfg):
     if len(intents) > 1:
         return None, "mixed intents"
     return intents.pop(), "ok"
+
+
+class Denoiser:
+    """Streaming spectral subtraction for steady noise (suction hiss, fans, hum).
+    Noise spectrum per bin = 10th percentile of the last ~3 s of frames, so speech doesn't raise it.
+    50% overlap sqrt-Hann frames of one block each; output lags input by half a block (25 ms)."""
+
+    def __init__(self, n=BLOCK, over=1.5, floor=0.1):
+        self.n, self.over, self.floor = n, over, floor
+        self.win = np.sqrt(np.hanning(n + 1)[:n])
+        self.prev = np.zeros(n // 2, np.float32)  # input tail carried into the next frame
+        self.tail = np.zeros(n // 2, np.float32)  # output tail waiting for overlap-add
+        self.hist = collections.deque(maxlen=int(3 * RATE / (n // 2)))
+
+    def frame(self, x):
+        spec = np.fft.rfft(x * self.win)
+        mag = np.abs(spec)
+        self.hist.append(mag)
+        noise = np.percentile(np.array(self.hist), 10, axis=0)
+        gain = np.maximum(1 - self.over * noise / np.maximum(mag, 1e-6), self.floor)
+        return np.fft.irfft(spec * gain, self.n) * self.win
+
+    def __call__(self, data):
+        x = np.concatenate([self.prev, np.frombuffer(data, np.int16).astype(np.float32)])
+        h, out = self.n // 2, []
+        for i in range(0, len(x) - self.n + 1, h):
+            y = self.frame(x[i:i + self.n])
+            out.append(self.tail + y[:h])
+            self.tail = y[h:]
+        self.prev = x[len(x) - h:] if out else x  # a short last block waits for more audio
+        if not out:
+            return b""
+        return np.clip(np.concatenate(out), -32768, 32767).astype(np.int16).tobytes()
 
 
 def make_recognizer(cfg, model_path=DEFAULT_MODEL):
@@ -93,7 +138,12 @@ def run(blocks, on_event, cfg, model_path=DEFAULT_MODEL, verbose=False):
     recent = collections.deque(maxlen=100)  # last 5 s of block RMS, for the noise floor
     loud_pos = 0.0  # stream seconds at the end of the last non-silent block = end of speech
     zeros = 0.0  # seconds of continuous digital silence (macOS gives all-zero audio when mic access is denied)
+    denoise = Denoiser(over=cfg["denoise"]) if cfg.get("denoise") else None
     for wall, data in blocks:
+        if denoise:
+            data = denoise(data)
+            if not data:
+                continue
         dur = len(data) / 2 / RATE
         pos += dur
         # Energy VAD. Noise floor = 10th percentile of the last 5 s, so it follows steady noise but not speech.
@@ -122,21 +172,23 @@ def run(blocks, on_event, cfg, model_path=DEFAULT_MODEL, verbose=False):
             words, early = json.loads(rec.FinalResult()).get("result", []), True  # resets rec
         else:
             continue
-        intent, reason = classify(words, cfg)
-        if intent:
-            # latency = silence waited (stream time) + compute/queueing delay since this block arrived
-            latency = (pos - loud_pos) + (time.monotonic() - wall)
-            ev = {"intent": intent, "text": " ".join(w["word"] for w in words),
-                  "conf": round(min(w["conf"] for w in words), 2),
-                  "latency_s": round(latency, 3), "t": time.time()}
-            on_event(ev)
-        if verbose and words:
-            heard = " ".join(f"{w['word']}({w['conf']:.2f})" for w in words if w["word"] != "[unk]")
-            n = sum(w["word"] == "[unk]" for w in words)
-            what = (heard or "-") + (f" + {n} other word(s)" if n else "")
-            how = "early, after short silence" if early else "Kaldi endpoint"
-            log(f"FIRED {intent:7}   {what}  latency {latency:.2f}s ({how})" if intent
-                else f"ignored           {what}  [{reason}]")
+        # ponytail: fires at the end of the utterance, so "Stop! Okay, let me..." waits for the talking to end
+        # (Kaldi endpoint, <= 10 s). Firing on partial results was tried: worse recall and latency.
+        for seg in segments(words, cfg.get("word_gap_s", 1e9)):
+            intent, reason = classify(seg, cfg)
+            if intent:
+                # latency = silence waited (stream time) + compute/queueing delay since this block arrived
+                latency = (pos - loud_pos) + (time.monotonic() - wall)
+                on_event({"intent": intent, "text": " ".join(w["word"] for w in seg),
+                          "conf": round(min(w["conf"] for w in seg), 2),
+                          "latency_s": round(latency, 3), "t": time.time()})
+            if verbose and seg:
+                heard = " ".join(f"{w['word']}({w['conf']:.2f})" for w in seg if w["word"] != "[unk]")
+                n = sum(w["word"] == "[unk]" for w in seg)
+                what = (heard or "-") + (f" + {n} other word(s)" if n else "")
+                how = "early, after short silence" if early else "Kaldi endpoint"
+                log(f"FIRED {intent:7}   {what}  latency {latency:.2f}s ({how})" if intent
+                    else f"ignored           {what}  [{reason}]")
 
 
 def with_transcript(blocks, model_path=DEFAULT_MODEL):
